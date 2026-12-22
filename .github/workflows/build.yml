@@ -105,17 +105,12 @@ jobs:
           }
 
           func answer(call *meowcaller.Call, incoming bool) {
-          	ln, err := net.Listen("tcp", "127.0.0.1:0")
+          	conn, err := net.Dial("tcp", "127.0.0.1:"+os.Getenv("AUDIO_PORT"))
           	if err != nil {
           		fmt.Println("Audio failed:", err)
           		return
           	}
-          	defer ln.Close()
-          	fmt.Println("A\t" + fmt.Sprint(ln.Addr().(*net.TCPAddr).Port))
-          	conn, err := ln.Accept()
-          	if err != nil {
-          		return
-          	}
+          	fmt.Println("A\t0")
           	call.Receive(pipe{conn})
           	if !incoming {
           } else if err := call.Answer(); err != nil {
@@ -708,6 +703,7 @@ jobs:
               static Main ui;
               static boolean visible, talking;
                         static String caller;
+              static java.net.ServerSocket server;
           static boolean outgoing, speaker;
               static String last = "Starting...";
               static ArrayList<String> lines = new ArrayList<String>();
@@ -756,6 +752,9 @@ jobs:
                           getApplicationInfo().nativeLibraryDir + "/libboot.so", number);
                       pb.directory(getFilesDir());
                       pb.redirectErrorStream(true);
+              if (server == null) server = new java.net.ServerSocket(0, 1,
+                  java.net.InetAddress.getByName("127.0.0.1"));
+              pb.environment().put("AUDIO_PORT", "" + server.getLocalPort());
                       p = pb.start();
                   } catch (Exception e) {
                       on("could not start: " + e);
@@ -794,7 +793,8 @@ jobs:
               new Thread() {
                   public void run() {
                       try {
-                          final Socket s = new Socket("127.0.0.1", port);
+                          server.setSoTimeout(5000);
+                          final Socket s = server.accept();
                           new Thread() {
                               public void run() { play(s); }
                           }.start();
@@ -928,7 +928,7 @@ jobs:
 
           cat > AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="boot.test" android:versionCode="5" android:versionName="1">
+              package="boot.test" android:versionCode="6" android:versionName="1">
               <uses-sdk android:minSdkVersion="10" android:targetSdkVersion="10"/>
               <uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.WAKE_LOCK"/>
