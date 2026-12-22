@@ -40,6 +40,7 @@ jobs:
           	"encoding/base64"
           	"strings"
           	"sync"
+          	"time"
           	"context"
           	_ "embed"
           	"fmt"
@@ -78,7 +79,7 @@ jobs:
           func emit(jid, title, text string) {
           	mu.Lock()
           	defer mu.Unlock()
-          	line := "M\t" + jid + "\t" + b64([]byte(title)) + "\t" + b64([]byte(text)) + "\n"
+          	line := "M\t" + jid + "\t" + b64([]byte(title)) + "\t" + b64([]byte(text)) + "\t" + fmt.Sprint(time.Now().Unix()) + "\n"
           	fmt.Print(line)
           	f, err := os.OpenFile("history.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
           	if err == nil {
@@ -103,7 +104,7 @@ jobs:
           	return err
           }
 
-          func answer(call *meowcaller.Call) {
+          func answer(call *meowcaller.Call, incoming bool) {
           	ln, err := net.Listen("tcp", "127.0.0.1:0")
           	if err != nil {
           		fmt.Println("Audio failed:", err)
@@ -116,7 +117,8 @@ jobs:
           		return
           	}
           	call.Receive(pipe{conn})
-          	if err := call.Answer(); err != nil {
+          	if !incoming {
+          } else if err := call.Answer(); err != nil {
           		fmt.Println("Answer failed:", err)
           		return
           	}
@@ -231,7 +233,7 @@ jobs:
           	for in.Scan() {
           		if in.Text() == "answer" && cur != nil {
                     			answered = true
-                    			go answer(cur)
+                    			go answer(cur, true)
                     		}
                     		if in.Text() == "hangup" && cur != nil {
                     			if answered {
@@ -241,6 +243,28 @@ jobs:
                     			}
                     			fmt.Println("E")
                     		}
+          if t, ok := strings.CutPrefix(in.Text(), "call\t"); ok {
+              call, err := calls.Call(ctx, t)
+              if err != nil {
+                  fmt.Println("Call failed:", err)
+                  fmt.Println("E")
+                  continue
+              }
+              cur, answered = call, true
+              call.OnEnd(func(string) { fmt.Println("E") })
+              go answer(call, false)
+              continue
+          }
+          if in.Text() == "logout" {
+              if err := c.Logout(ctx); err != nil {
+                  fmt.Println("Logout failed:", err)
+                  continue
+              }
+              os.Remove("paired")
+              os.Remove("history.log")
+              fmt.Println("Logged out. Use Menu > Exit, then reopen.")
+              continue
+          }
                     		p := strings.Split(in.Text(), "\t")
           		if len(p) != 2 {
           			continue
@@ -266,6 +290,12 @@ jobs:
 
           import android.app.Activity;
           import android.app.NotificationManager;
+          import android.app.AlertDialog;
+          import android.content.DialogInterface;
+          import android.media.AudioManager;
+          import android.text.InputType;
+          import android.view.Menu;
+          import android.view.MenuItem;
           import android.content.Intent;
           import android.os.Bundle;
           import android.util.Base64;
@@ -293,7 +323,11 @@ jobs:
                   status = new TextView(this);
                   status.setText("Starting...");
                   list = new ListView(this);
-                  adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1);
+                  adapter = new ArrayAdapter<String>(this, 0) {
+                      public View getView(int i, View old, android.view.ViewGroup g) {
+                          return row(getItem(i));
+                      }
+                  };
                   list.setAdapter(adapter);
                   log = new TextView(this);
                   log.setTextSize(17);
@@ -301,6 +335,23 @@ jobs:
                   scroll.addView(log);
                   box = new EditText(this);
                   send = new Button(this);
+              LinearLayout top = new LinearLayout(this);
+              top.setBackgroundColor(0xff333333);
+              title = text("Chats", 20, 0xffffffff, true);
+              title.setSingleLine(true);
+              title.setPadding(dp(12), dp(12), 0, dp(12));
+              top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+              icon(top, android.R.drawable.ic_menu_search, new View.OnClickListener() {
+                  public void onClick(View v) { search(); }
+              });
+              compose = icon(top, android.R.drawable.ic_menu_edit, new View.OnClickListener() {
+                  public void onClick(View v) {
+                      if (Engine.p == null) status.setText("Pair first");
+                      else if (open == null) ask(false);
+                      else if (!open.endsWith("@g.us")) dial(open, names.get(open));
+                  }
+              });
+              l.addView(top);
                   l.addView(status);
                             answer = new Button(this);
                             hang = new Button(this);
@@ -321,10 +372,32 @@ jobs:
                   l.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
                   l.addView(box);
                   l.addView(send);
+              bottom = new LinearLayout(this);
+              bottom.setBackgroundColor(0xff333333);
+              String[] tabs = {"Chats", "Calls", "Dial", "More"};
+              for (int i = 0; i < tabs.length; i++) {
+                  final int tab = i;
+                  TextView t = text(tabs[i], 15, 0xffffffff, true);
+                  t.setGravity(android.view.Gravity.CENTER);
+                  t.setPadding(0, dp(14), 0, dp(14));
+                  t.setClickable(true);
+                  t.setBackgroundResource(android.R.drawable.list_selector_background);
+                  t.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          if (tab == 0) { query = ""; draw(); }
+                          else if (tab == 1) history();
+                          else if (tab == 2) { if (Engine.p != null) ask(true); }
+                          else openOptionsMenu();
+                      }
+                  });
+                  bottom.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
+              }
+              l.addView(bottom);
                   setContentView(l);
                   list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
                       public void onItemClick(AdapterView<?> a, View v, int i, long id) {
-                          open = order.get(i);
+                          open = adapter.getItem(i);
+                          unread.remove(open);
                           box.setText("");
                           draw();
                       }
@@ -348,16 +421,95 @@ jobs:
                       }
                   });
                   Engine.ui = this;
+                  replaying = true;
                   for (String x : Engine.lines) handle(x);
+                  replaying = false;
+                  draw();
                   status.setText(Engine.last);
                   draw();
                   if (new File(getFilesDir(), "paired").exists()) start("");
                   else status.setText("Type your number with country code, then tap Pair");
               }
 
+              String query = "";
+              boolean replaying;
+              TextView title;
+              ImageButton compose;
+              LinearLayout bottom;
+              HashMap<String, String> preview = new HashMap<String, String>();
+              HashMap<String, String> when = new HashMap<String, String>();
+              HashMap<String, Integer> unread = new HashMap<String, Integer>();
+
+              int dp(int x) {
+                  return (int) (x * getResources().getDisplayMetrics().density);
+              }
+
+              TextView text(String s, int size, int color, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(size);
+                  t.setTextColor(color);
+                  if (bold) t.setTypeface(null, android.graphics.Typeface.BOLD);
+                  return t;
+              }
+
+              ImageButton icon(LinearLayout bar, int res, View.OnClickListener c) {
+                  ImageButton b = new ImageButton(this);
+                  b.setImageResource(res);
+                  b.setBackgroundResource(android.R.drawable.list_selector_background);
+                  b.setOnClickListener(c);
+                  bar.addView(b, dp(52), dp(52));
+                  return b;
+              }
+
+              View row(String jid) {
+                  String name = names.get(jid);
+                  LinearLayout r = new LinearLayout(this);
+                  r.setPadding(dp(8), dp(8), dp(8), dp(8));
+                  r.setBackgroundColor(jid.endsWith("@g.us") || unread.containsKey(jid) ? 0xffe8e8e8 : 0xffffffff);
+                  TextView pic = text(name.substring(0, 1).toUpperCase(), 24, 0xffffffff, true);
+                  pic.setGravity(android.view.Gravity.CENTER);
+                  int[] colors = {0xff5b8fa8, 0xff8a9a5b, 0xffa8736b, 0xff7d6b9e};
+                  pic.setBackgroundColor(colors[(jid.hashCode() & 0x7fffffff) % colors.length]);
+                  r.addView(pic, dp(52), dp(52));
+                  LinearLayout mid = new LinearLayout(this);
+                  mid.setOrientation(LinearLayout.VERTICAL);
+                  mid.setPadding(dp(10), 0, dp(6), 0);
+                  TextView n = text(name, 18, 0xff000000, true);
+                  n.setSingleLine(true);
+                  TextView m = text(preview.containsKey(jid) ? preview.get(jid) : "", 14, 0xff777777, false);
+                  m.setSingleLine(true);
+                  m.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                  mid.addView(n);
+                  mid.addView(m);
+                  r.addView(mid, new LinearLayout.LayoutParams(0, -2, 1));
+                  LinearLayout side = new LinearLayout(this);
+                  side.setOrientation(LinearLayout.VERTICAL);
+                  side.setGravity(android.view.Gravity.RIGHT);
+                  side.addView(text(when.containsKey(jid) ? when.get(jid) : "", 12, 0xff888888, false));
+                  if (unread.containsKey(jid)) {
+                      TextView c = text(" " + unread.get(jid) + " ", 13, 0xffffffff, true);
+                      c.setBackgroundColor(0xff5a6b73);
+                      side.addView(c, -2, -2);
+                  }
+                  r.addView(side, -2, -2);
+                  return r;
+              }
+
+              void search() {
+                  final EditText in = new EditText(this);
+                  new AlertDialog.Builder(this).setTitle("Search chats").setView(in)
+                      .setPositiveButton("Search", new DialogInterface.OnClickListener() {
+                          public void onClick(DialogInterface d, int w) {
+                              query = in.getText().toString().trim().toLowerCase();
+                              draw();
+                          }
+                      }).show();
+              }
+
               void draw() {
                             int call = Engine.caller == null ? View.GONE : View.VISIBLE;
-                            answer.setVisibility(call);
+                            answer.setVisibility(Engine.outgoing ? View.GONE : call);
                             hang.setVisibility(call);
                             answer.setText("Answer " + Engine.caller);
                             if (Engine.caller == null) answer.setEnabled(true);
@@ -368,7 +520,14 @@ jobs:
                   send.setVisibility(box.getVisibility());
                   send.setText(chat ? "Send" : "Pair");
                   adapter.clear();
-                  for (String j : order) adapter.add(names.get(j));
+                  for (String j : order)
+                      if (names.get(j).toLowerCase().contains(query)) adapter.add(j);
+                  title.setText(chat ? names.get(open) : query.length() > 0 ? "Search: " + query : "Chats");
+                  compose.setImageResource(chat ? android.R.drawable.ic_menu_call : android.R.drawable.ic_menu_edit);
+                  bottom.setVisibility(chat ? View.GONE : View.VISIBLE);
+                  String st = status.getText().toString();
+                  status.setVisibility(st.startsWith("CONNECTED") || st.startsWith("Engine starting")
+                      ? View.GONE : View.VISIBLE);
                   if (chat) {
                       log.setText(chats.get(open));
                       scroll.post(new Runnable() {
@@ -383,7 +542,7 @@ jobs:
 
               void handle(String line) {
                   String[] f = line.split("\t", -1);
-                  if (f.length != 4 || !f[0].equals("M")) {
+                  if (f.length < 4 || !f[0].equals("M")) {
                       status.setText(line);
                       draw();
                       return;
@@ -395,6 +554,12 @@ jobs:
                   }
                   if (title.length() > 0) names.put(jid, title);
                   chats.get(jid).append(dec(f[3])).append("\n\n");
+              String body = dec(f[3]);
+              preview.put(jid, body.startsWith("Me: ") ? "\u2713 " + body.substring(4) : body);
+              if (f.length > 4) when.put(jid, new java.text.SimpleDateFormat("HH:mm")
+                  .format(new Date(Long.parseLong(f[4]) * 1000)));
+              if (!replaying && !jid.equals(open) && !body.startsWith("Me: "))
+                  unread.put(jid, unread.containsKey(jid) ? unread.get(jid) + 1 : 1);
                   order.remove(jid);
                   order.add(0, jid);
                   draw();
@@ -414,6 +579,100 @@ jobs:
                   Engine.visible = false;
                   super.onPause();
               }
+
+          public boolean onCreateOptionsMenu(Menu m) {
+              String[] items = {"New chat", "Call", "Speaker on/off",
+                  "Call history", "Log out", "Exit"};
+              for (int i = 0; i < items.length; i++) m.add(0, i, i, items[i]);
+              return true;
+          }
+
+          public boolean onOptionsItemSelected(MenuItem item) {
+              int id = item.getItemId();
+              if (id == 5) {
+                  stopService(new Intent(this, Engine.class));
+                  finish();
+              } else if (Engine.p == null) {
+                  status.setText("Pair first");
+              } else if (id == 0) {
+                  ask(false);
+              } else if (id == 1) {
+                  if (open == null) ask(true);
+                  else if (open.endsWith("@g.us")) status.setText("No group calls yet");
+                  else dial(open, names.get(open));
+              } else if (id == 2) {
+                  Engine.speaker = !Engine.speaker;
+                  ((AudioManager) getSystemService(AUDIO_SERVICE))
+                      .setSpeakerphoneOn(Engine.speaker);
+                  status.setText(Engine.speaker ? "Speaker on" : "Speaker off");
+              } else if (id == 3) {
+                  history();
+              } else if (id == 4) {
+                  new AlertDialog.Builder(this).setTitle("Log out and erase chats?")
+                      .setPositiveButton("Log out", new DialogInterface.OnClickListener() {
+                          public void onClick(DialogInterface d, int w) {
+                              Engine.command("logout");
+                              Engine.lines.clear();
+                              chats.clear();
+                              order.clear();
+                              open = null;
+                              draw();
+                          }
+                      }).setNegativeButton("Cancel", null).show();
+              }
+              return true;
+          }
+
+          void ask(final boolean call) {
+              final EditText in = new EditText(this);
+              in.setInputType(InputType.TYPE_CLASS_PHONE);
+              new AlertDialog.Builder(this).setTitle("Number with country code").setView(in)
+                  .setPositiveButton(call ? "Call" : "Chat", new DialogInterface.OnClickListener() {
+                      public void onClick(DialogInterface d, int w) {
+                          String n = in.getText().toString().replaceAll("[^0-9]", "");
+                          if (n.length() == 0) return;
+                          if (call) {
+                              dial("+" + n, n);
+                              return;
+                          }
+                          String jid = n + "@s.whatsapp.net";
+                          if (!chats.containsKey(jid)) {
+                              chats.put(jid, new StringBuilder());
+                              names.put(jid, n);
+                              order.add(0, jid);
+                          }
+                          open = jid;
+                          draw();
+                      }
+                  }).show();
+          }
+
+          void dial(String target, String name) {
+              if (Engine.caller != null) return;
+              Engine.caller = name;
+              Engine.outgoing = true;
+              Engine.command("call\t" + target);
+              try {
+                  FileOutputStream o = openFileOutput("calls.txt", MODE_APPEND);
+                  o.write((new Date().toLocaleString() + "  Outgoing: " + name + "\n").getBytes("UTF-8"));
+                  o.close();
+              } catch (IOException e) {}
+              status.setText("Calling " + name);
+              draw();
+          }
+
+          void history() {
+              String text = "No calls yet";
+              try {
+                  DataInputStream in = new DataInputStream(openFileInput("calls.txt"));
+                  byte[] b = new byte[in.available()];
+                  in.readFully(b);
+                  in.close();
+                  text = new String(b, "UTF-8");
+              } catch (IOException e) {}
+              new AlertDialog.Builder(this).setTitle("Call history").setMessage(text)
+                  .setPositiveButton("Close", null).show();
+          }
 
               public void onBackPressed() {
                   if (open != null) {
@@ -449,6 +708,7 @@ jobs:
               static Main ui;
               static boolean visible, talking;
                         static String caller;
+          static boolean outgoing, speaker;
               static String last = "Starting...";
               static ArrayList<String> lines = new ArrayList<String>();
               Handler h = new Handler();
@@ -530,7 +790,7 @@ jobs:
               talking = true;
               final AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
               am.setMode(AudioManager.MODE_IN_CALL);
-              am.setSpeakerphoneOn(false);
+              am.setSpeakerphoneOn(speaker);
               new Thread() {
                   public void run() {
                       try {
@@ -582,6 +842,27 @@ jobs:
               }
           }
 
+          void record(String what) {
+              try {
+                  FileOutputStream o = openFileOutput("calls.txt", MODE_APPEND);
+                  o.write((new Date().toLocaleString() + "  " + what + "\n").getBytes("UTF-8"));
+                  o.close();
+              } catch (IOException e) {}
+          }
+
+          public void onDestroy() {
+              talking = false;
+              if (p != null) p.destroy();
+              p = null;
+              caller = null;
+              last = "Starting...";
+              if (wake != null) {
+                  wake.release();
+                  wifi.release();
+              }
+              super.onDestroy();
+          }
+
           void stopAudio() { talking = false; }
 
           void post(final String s) {
@@ -612,6 +893,8 @@ jobs:
                       h.removeCallbacks(hush);
                       h.postDelayed(hush, 45000);
                                 caller = dec(f[1]);
+          outgoing = false;
+          record("Incoming: " + caller);
                                 if (ui != null) ui.draw();
                   } else if (s.equals("E")) {
                                 hush.run();
@@ -629,17 +912,34 @@ jobs:
           }
           EOF
 
+          cat > src/boot/test/Boot.java <<'EOF'
+          package boot.test;
+
+          import android.content.*;
+          import java.io.File;
+
+          public class Boot extends BroadcastReceiver {
+              public void onReceive(Context c, Intent i) {
+                  if (new File(c.getFilesDir(), "paired").exists())
+                      c.startService(new Intent(c, Engine.class).putExtra("n", ""));
+              }
+          }
+          EOF
+
           cat > AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="boot.test" android:versionCode="3" android:versionName="1">
+              package="boot.test" android:versionCode="5" android:versionName="1">
               <uses-sdk android:minSdkVersion="10" android:targetSdkVersion="10"/>
               <uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.WAKE_LOCK"/>
               <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
               <uses-permission android:name="android.permission.RECORD_AUDIO"/>
               <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
               <application android:label="WA Gingerbread">
                   <activity android:name=".Main" android:launchMode="singleTask"
+                        android:theme="@android:style/Theme.Light.NoTitleBar"
+                        android:windowSoftInputMode="adjustResize"
                       android:configChanges="orientation|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
@@ -647,6 +947,9 @@ jobs:
                       </intent-filter>
                   </activity>
                   <service android:name=".Engine"/>
+                  <receiver android:name=".Boot">
+                      <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+                  </receiver>
               </application>
           </manifest>
           EOF
