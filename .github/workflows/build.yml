@@ -1,0 +1,155 @@
+name: Gingerbread boot test
+on: [push, workflow_dispatch]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Write sources
+        run: |
+          mkdir -p go src/boot/test stage/lib/armeabi
+
+          cat > go/main.go <<'EOF'
+          package main
+
+          import (
+          	"context"
+          	"crypto/tls"
+          	"crypto/x509"
+          	_ "embed"
+          	"fmt"
+          	"net"
+          	"net/http"
+          	"os"
+          	"runtime"
+          	"time"
+          )
+
+          // Gingerbread's own root certificates are too old, so ship fresh ones
+          //go:embed cacert.pem
+          var pem []byte
+
+          func main() {
+          	fmt.Println("GO IS ALIVE:", runtime.Version())
+          	k, _ := os.ReadFile("/proc/version")
+          	fmt.Println(string(k))
+
+          	// Android has no /etc/resolv.conf, so set DNS ourselves
+          	net.DefaultResolver = &net.Resolver{PreferGo: true,
+          		Dial: func(ctx context.Context, n, _ string) (net.Conn, error) {
+          			var d net.Dialer
+          			return d.DialContext(ctx, n, "8.8.8.8:53")
+          		}}
+
+          	roots := x509.NewCertPool()
+          	roots.AppendCertsFromPEM(pem)
+          	c := http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{
+          		TLSClientConfig: &tls.Config{RootCAs: roots}}}
+          	r, err := c.Get("https://web.whatsapp.com")
+          	if err != nil {
+          		fmt.Println("HTTPS FAILED:", err)
+          		return
+          	}
+          	r.Body.Close()
+          	fmt.Println("HTTPS OK:", r.Status)
+          }
+          EOF
+
+          cat > src/boot/test/Main.java <<'EOF'
+          package boot.test;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+
+          public class Main extends Activity {
+              TextView out;
+
+              public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  out = new TextView(this);
+                  ScrollView s = new ScrollView(this);
+                  s.addView(out);
+                  setContentView(s);
+                  new Thread() {
+                      public void run() {
+                          try {
+                              ProcessBuilder pb = new ProcessBuilder(
+                                  getApplicationInfo().nativeLibraryDir + "/libboot.so");
+                              pb.redirectErrorStream(true);
+                              Process p = pb.start();
+                              BufferedReader r = new BufferedReader(
+                                  new InputStreamReader(p.getInputStream()));
+                              String line;
+                              while ((line = r.readLine()) != null) show(line);
+                              show("exit code: " + p.waitFor());
+                          } catch (Exception e) {
+                              show("could not start: " + e);
+                          }
+                      }
+                  }.start();
+              }
+
+              void show(final String line) {
+                  runOnUiThread(new Runnable() {
+                      public void run() { out.append(line + "\n"); }
+                  });
+              }
+          }
+          EOF
+
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="boot.test" android:versionCode="1" android:versionName="1">
+              <uses-sdk android:minSdkVersion="10" android:targetSdkVersion="10"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="Boot Test">
+                  <activity android:name=".Main">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+      - name: Build Go engine
+        working-directory: go
+        run: |
+          go mod init boot
+          curl -fsSL https://curl.se/ca/cacert.pem -o cacert.pem
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 \
+            go build -trimpath -ldflags="-s -w" -o ../stage/lib/armeabi/libboot.so .
+
+      - name: Build APK
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
+          mkdir classes
+          javac -source 8 -target 8 -bootclasspath $JAR -d classes src/boot/test/Main.java
+          $BT/d8 --min-api 10 --lib $JAR --output stage classes/boot/test/*.class
+          $BT/aapt package -f -M AndroidManifest.xml -I $JAR -F raw.apk
+          (cd stage && zip -r ../raw.apk classes.dex lib)
+          $BT/zipalign -f 4 raw.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android \
+            -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname CN=test
+          $BT/apksigner sign --ks k.jks --ks-pass pass:android \
+            --min-sdk-version 10 --out boottest.apk aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boottest
+          path: boottest.apk
