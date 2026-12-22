@@ -45,10 +45,13 @@ jobs:
           	_ "embed"
           	"fmt"
           	"net"
+          	"net/http"
           	"os"
           	"runtime"
 
+          	"github.com/purpshell/meowcaller"
           	"go.mau.fi/whatsmeow"
+          	"go.mau.fi/whatsmeow/store"
           	"go.mau.fi/whatsmeow/proto/waE2E"
           	"go.mau.fi/whatsmeow/types"
           	"google.golang.org/protobuf/proto"
@@ -85,6 +88,42 @@ jobs:
           	}
           }
 
+          var cur *meowcaller.Call
+          var answered bool
+
+          // pipe carries the other person's voice to the Java side
+          type pipe struct{ net.Conn }
+
+          func (p pipe) WriteFrame(f []float32) error {
+          	b := make([]byte, len(f)*2)
+          	for i, v := range f {
+          		x := int16(max(-1, min(1, v)) * 32767)
+          		b[2*i], b[2*i+1] = byte(x), byte(x>>8)
+          	}
+          	_, err := p.Write(b)
+          	return err
+          }
+
+          func answer(call *meowcaller.Call) {
+          	ln, err := net.Listen("tcp", "127.0.0.1:0")
+          	if err != nil {
+          		fmt.Println("Audio failed:", err)
+          		return
+          	}
+          	defer ln.Close()
+          	fmt.Println("A\t" + fmt.Sprint(ln.Addr().(*net.TCPAddr).Port))
+          	conn, err := ln.Accept()
+          	if err != nil {
+          		return
+          	}
+          	call.Receive(pipe{conn})
+          	if err := call.Answer(); err != nil {
+          		fmt.Println("Answer failed:", err)
+          		return
+          	}
+          	call.Play(meowcaller.PCMStream(conn))
+          }
+
           func main() {
           	old, _ := os.ReadFile("history.log")
           	fmt.Print(string(old))
@@ -103,28 +142,34 @@ jobs:
           	check(err)
           	dev, err := db.GetFirstDevice(ctx)
           	check(err)
-          	c := whatsmeow.NewClient(dev, waLog.Noop)
-          	c.AddEventHandler(func(e any) {
+          	if v, err := whatsmeow.GetLatestVersion(ctx, http.DefaultClient); err == nil {
+                    		store.SetWAVersion(*v)
+                    	}
+                    	c := whatsmeow.NewClient(dev, waLog.Noop)
+          	calls := meowcaller.NewClient(c)
+                    	calls.OnIncomingCall(func(call *meowcaller.Call) {
+                    		cur, answered = call, false
+                    		name := call.Peer().User
+                    		if i, err := c.Store.Contacts.GetContact(ctx, call.Peer().ToNonAD()); err == nil && i.Found && i.FullName+i.PushName != "" {
+                    			name = i.FullName
+                    			if name == "" {
+                    				name = i.PushName
+                    			}
+                    		}
+                    		call.OnEnd(func(string) { fmt.Println("E") })
+                    		fmt.Println("C\t" + b64([]byte(name)))
+                    	})
+                    	c.AddEventHandler(func(e any) {
           		switch v := e.(type) {
           		case *events.PairSuccess:
           			fmt.Println("PAIRED!")
           			os.WriteFile("paired", nil, 0600)
           		case *events.Connected:
-          			fmt.Println("CONNECTED. Send yourself a test message.")
-          		case *events.CallOffer:
-          if time.Since(v.Timestamp) < time.Minute {
-          	name := v.From.User
-          	if i, err := c.Store.Contacts.GetContact(ctx, v.From.ToNonAD()); err == nil && i.Found {
-          		if i.FullName != "" {
-          			name = i.FullName
-          		} else if i.PushName != "" {
-          			name = i.PushName
-          		}
-          	}
-          	fmt.Println("C\t" + b64([]byte(name)))
-          }
-          case *events.CallTerminate, *events.CallAccept, *events.CallReject:
-          	fmt.Println("E")
+          			fmt.Println("CONNECTED. Chats appear here when messages arrive.")
+          		case *events.CallAccept:
+          			if !answered {
+          				fmt.Println("E")
+          			}
           case *events.ConnectFailure:
           	fmt.Println("Connection failed:", v.Reason)
           case *events.LoggedOut:
@@ -185,7 +230,19 @@ jobs:
           	}
           	in := bufio.NewScanner(os.Stdin)
           	for in.Scan() {
-          		p := strings.Split(in.Text(), "\t")
+          		if in.Text() == "answer" && cur != nil {
+                    			answered = true
+                    			go answer(cur)
+                    		}
+                    		if in.Text() == "hangup" && cur != nil {
+                    			if answered {
+                    				cur.Hangup()
+                    			} else {
+                    				cur.Reject()
+                    			}
+                    			fmt.Println("E")
+                    		}
+                    		p := strings.Split(in.Text(), "\t")
           		if len(p) != 2 {
           			continue
           		}
@@ -221,7 +278,7 @@ jobs:
           public class Main extends Activity {
               TextView status, log;
               EditText box;
-              Button send;
+              Button send, answer, hang;
               ListView list;
               ScrollView scroll;
               ArrayAdapter<String> adapter;
@@ -246,6 +303,21 @@ jobs:
                   box = new EditText(this);
                   send = new Button(this);
                   l.addView(status);
+                            answer = new Button(this);
+                            hang = new Button(this);
+                            hang.setText("Hang up / decline");
+                            l.addView(answer);
+                            l.addView(hang);
+                            answer.setOnClickListener(new View.OnClickListener() {
+                                public void onClick(View v) {
+                                    Engine.command("answer");
+                                    ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(3);
+                                    answer.setEnabled(false);
+                                }
+                            });
+                            hang.setOnClickListener(new View.OnClickListener() {
+                                public void onClick(View v) { Engine.command("hangup"); }
+                            });
                   l.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
                   l.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
                   l.addView(box);
@@ -285,6 +357,11 @@ jobs:
               }
 
               void draw() {
+                            int call = Engine.caller == null ? View.GONE : View.VISIBLE;
+                            answer.setVisibility(call);
+                            hang.setVisibility(call);
+                            answer.setText("Answer " + Engine.caller);
+                            if (Engine.caller == null) answer.setEnabled(true);
                   boolean chat = open != null;
                   list.setVisibility(chat ? View.GONE : View.VISIBLE);
                   scroll.setVisibility(chat ? View.VISIBLE : View.GONE);
@@ -309,6 +386,7 @@ jobs:
                   String[] f = line.split("\t", -1);
                   if (f.length != 4 || !f[0].equals("M")) {
                       status.setText(line);
+                      draw();
                       return;
                   }
                   String jid = f[1], title = dec(f[2]);
@@ -364,12 +442,14 @@ jobs:
           import java.lang.Process;
           import android.util.Base64;
           import java.io.*;
+          import java.net.Socket;
           import java.util.*;
 
           public class Engine extends Service {
               static Process p;
               static Main ui;
-              static boolean visible;
+              static boolean visible, talking;
+                        static String caller;
               static String last = "Starting...";
               static ArrayList<String> lines = new ArrayList<String>();
               Handler h = new Handler();
@@ -438,7 +518,74 @@ jobs:
                   return START_STICKY;
               }
 
-              void post(final String s) {
+              static void command(String c) {
+              try {
+                  p.getOutputStream().write((c + "\n").getBytes());
+                  p.getOutputStream().flush();
+              } catch (IOException e) {
+                  last = "Failed: " + e;
+              }
+          }
+
+          void startAudio(final int port) {
+              talking = true;
+              final AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+              am.setMode(AudioManager.MODE_IN_CALL);
+              am.setSpeakerphoneOn(false);
+              new Thread() {
+                  public void run() {
+                      try {
+                          final Socket s = new Socket("127.0.0.1", port);
+                          new Thread() {
+                              public void run() { play(s); }
+                          }.start();
+                          int min = AudioRecord.getMinBufferSize(16000,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                          AudioRecord mic = new AudioRecord(MediaRecorder.AudioSource.MIC, 16000,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                              Math.max(min, 3840));
+                          byte[] b = new byte[640];
+                          try {
+                              mic.startRecording();
+                              while (talking) {
+                                  int n = mic.read(b, 0, b.length);
+                                  if (n > 0) s.getOutputStream().write(b, 0, n);
+                              }
+                          } finally {
+                              mic.release();
+                              s.close();
+                          }
+                      } catch (Exception e) {
+                          post("Mic stopped: " + e);
+                      }
+                      am.setMode(AudioManager.MODE_NORMAL);
+                  }
+              }.start();
+          }
+
+          void play(Socket s) {
+              int min = AudioTrack.getMinBufferSize(16000,
+                  AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+              AudioTrack out = new AudioTrack(AudioManager.STREAM_VOICE_CALL, 16000,
+                  AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                  Math.max(min, 3840), AudioTrack.MODE_STREAM);
+              byte[] b = new byte[640];
+              try {
+                  out.play();
+                  DataInputStream in = new DataInputStream(s.getInputStream());
+                  while (talking) {
+                      in.readFully(b);
+                      out.write(b, 0, b.length);
+                  }
+              } catch (IOException e) {
+              } finally {
+                  out.release();
+              }
+          }
+
+          void stopAudio() { talking = false; }
+
+          void post(final String s) {
                   h.post(new Runnable() {
                       public void run() { on(s); }
                   });
@@ -465,8 +612,15 @@ jobs:
                       notes().notify(3, n);
                       h.removeCallbacks(hush);
                       h.postDelayed(hush, 45000);
+                                caller = dec(f[1]);
+                                if (ui != null) ui.draw();
                   } else if (s.equals("E")) {
-                      hush.run();
+                                hush.run();
+                                caller = null;
+                                stopAudio();
+                                if (ui != null) ui.draw();
+                            } else if (f[0].equals("A") && f.length == 2) {
+                                startAudio(Integer.parseInt(f[1]));
                   } else {
                       if (f[0].equals("M")) lines.add(s);
                       else last = s;
@@ -478,11 +632,13 @@ jobs:
 
           cat > AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="boot.test" android:versionCode="2" android:versionName="1">
+              package="boot.test" android:versionCode="3" android:versionName="1">
               <uses-sdk android:minSdkVersion="10" android:targetSdkVersion="10"/>
               <uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.WAKE_LOCK"/>
               <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
               <application android:label="WA Gingerbread">
                   <activity android:name=".Main" android:launchMode="singleTask"
                       android:configChanges="orientation|keyboardHidden">
@@ -501,7 +657,7 @@ jobs:
         run: |
           go mod init boot
           curl -fsSL https://curl.se/ca/cacert.pem -o cacert.pem
-          go get go.mau.fi/whatsmeow@latest modernc.org/sqlite@latest
+          go get github.com/purpshell/meowcaller@27a3c6b18657614c9ec2ed16dfc497eff11de6ec modernc.org/sqlite@latest
           go mod tidy
           CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 \
             go build -trimpath -ldflags="-s -w" -o ../stage/lib/armeabi/libboot.so .
@@ -517,9 +673,9 @@ jobs:
           (cd stage && zip -r ../raw.apk classes.dex lib)
           $BT/zipalign -f 4 raw.apk aligned.apk
           $BT/apksigner sign --ks k.jks --ks-pass pass:android \
-            --min-sdk-version 10 --out boottest.apk aligned.apk
+            --min-sdk-version 10 --out wa-gingerbread.apk aligned.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: boottest
-          path: boottest.apk
+          name: wa-gingerbread
+          path: wa-gingerbread.apk
