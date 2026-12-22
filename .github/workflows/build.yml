@@ -1,4 +1,4 @@
-name: WhatsApp Gingerbread pairing
+name: WhatsApp Gingerbread chat
 on: [push, workflow_dispatch]
 
 jobs:
@@ -6,7 +6,19 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GOTOOLCHAIN: auto
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Keep one signing key
+        run: |
+          if [ ! -f k.jks ]; then
+            keytool -genkeypair -keystore k.jks -storepass android -keypass android \
+              -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname CN=test
+            git config user.name build
+            git config user.email build@localhost
+            git add k.jks && git commit -m "add signing key" && git push
+          fi
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.14'
@@ -24,15 +36,21 @@ jobs:
           package main
 
           import (
+          	"bufio"
+          	"encoding/base64"
+          	"strings"
+          	"sync"
           	"context"
           	_ "embed"
           	"fmt"
           	"net"
           	"os"
           	"runtime"
-          	"time"
 
           	"go.mau.fi/whatsmeow"
+          	"go.mau.fi/whatsmeow/proto/waE2E"
+          	"go.mau.fi/whatsmeow/types"
+          	"google.golang.org/protobuf/proto"
           	"go.mau.fi/whatsmeow/store/sqlstore"
           	"go.mau.fi/whatsmeow/types/events"
           	waLog "go.mau.fi/whatsmeow/util/log"
@@ -49,7 +67,26 @@ jobs:
           	}
           }
 
+          var mu sync.Mutex
+
+          var b64 = base64.StdEncoding.EncodeToString
+
+          // emit shows a message in the app and saves it for next launch
+          func emit(jid, title, text string) {
+          	mu.Lock()
+          	defer mu.Unlock()
+          	line := "M\t" + jid + "\t" + b64([]byte(title)) + "\t" + b64([]byte(text)) + "\n"
+          	fmt.Print(line)
+          	f, err := os.OpenFile("history.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+          	if err == nil {
+          		f.WriteString(line)
+          		f.Close()
+          	}
+          }
+
           func main() {
+          	old, _ := os.ReadFile("history.log")
+          	fmt.Print(string(old))
           	fmt.Println("Engine starting,", runtime.Version())
           	check(os.WriteFile("cacert.pem", pem, 0600))
           	os.Setenv("SSL_CERT_FILE", "cacert.pem")
@@ -70,16 +107,38 @@ jobs:
           		switch v := e.(type) {
           		case *events.PairSuccess:
           			fmt.Println("PAIRED!")
+          			os.WriteFile("paired", nil, 0600)
           		case *events.Connected:
           			fmt.Println("CONNECTED. Send yourself a test message.")
           		case *events.LoggedOut:
           			fmt.Println("Logged out. Clear app data and pair again.")
           		case *events.Message:
+          			chat := v.Info.Chat
+          			if chat == types.StatusBroadcastJID {
+          				return
+          			}
           			text := v.Message.GetConversation()
           			if text == "" {
           				text = v.Message.GetExtendedTextMessage().GetText()
           			}
-          			fmt.Println(v.Info.PushName+":", text)
+          			if text == "" {
+          				if v.Info.Type != "media" {
+          					return
+          				}
+          				text = "[media]"
+          			}
+          			title, who := "", v.Info.PushName
+          			if v.Info.IsGroup {
+          				if i, err := c.GetGroupInfo(ctx, chat); err == nil {
+          					title = i.Name
+          				}
+          			} else if !v.Info.IsFromMe {
+          				title = who
+          			}
+          			if v.Info.IsFromMe {
+          				who = "Me"
+          			}
+          			emit(chat.String(), title, who+": "+text)
           		}
           	})
 
@@ -103,8 +162,24 @@ jobs:
           			}
           		}()
           	}
-          	for {
-          		time.Sleep(time.Hour)
+          	in := bufio.NewScanner(os.Stdin)
+          	for in.Scan() {
+          		p := strings.Split(in.Text(), "\t")
+          		if len(p) != 2 {
+          			continue
+          		}
+          		jid, err := types.ParseJID(p[0])
+          		text, err2 := base64.StdEncoding.DecodeString(p[1])
+          		if err != nil || err2 != nil {
+          			continue
+          		}
+          		_, err = c.SendMessage(ctx, jid,
+          			&waE2E.Message{Conversation: proto.String(string(text))})
+          		if err != nil {
+          			fmt.Println("Send failed:", err)
+          			continue
+          		}
+          		emit(p[0], "", "Me: "+string(text))
           	}
           }
           EOF
@@ -114,66 +189,154 @@ jobs:
 
           import android.app.Activity;
           import android.os.Bundle;
-          import android.text.InputType;
+          import android.util.Base64;
           import android.view.View;
           import android.widget.*;
           import java.io.*;
+          import java.util.*;
 
           public class Main extends Activity {
-              TextView out;
               Process p;
+              TextView status, log;
+              EditText box;
+              Button send;
+              ListView list;
+              ScrollView scroll;
+              ArrayAdapter<String> adapter;
+              ArrayList<String> order = new ArrayList<String>();
+              HashMap<String, String> names = new HashMap<String, String>();
+              HashMap<String, StringBuilder> chats = new HashMap<String, StringBuilder>();
+              String open;
 
               public void onCreate(Bundle b) {
                   super.onCreate(b);
                   LinearLayout l = new LinearLayout(this);
                   l.setOrientation(LinearLayout.VERTICAL);
-                  final EditText num = new EditText(this);
-                  num.setHint("Number with country code, digits only");
-                  num.setInputType(InputType.TYPE_CLASS_PHONE);
-                  final Button go = new Button(this);
-                  go.setText("Start");
-                  out = new TextView(this);
-                  out.setTextSize(18);
-                  ScrollView s = new ScrollView(this);
-                  s.addView(out);
-                  l.addView(num);
-                  l.addView(go);
-                  l.addView(s);
-                  l.setKeepScreenOn(true);
+                  status = new TextView(this);
+                  status.setText("Starting...");
+                  list = new ListView(this);
+                  adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1);
+                  list.setAdapter(adapter);
+                  log = new TextView(this);
+                  log.setTextSize(17);
+                  scroll = new ScrollView(this);
+                  scroll.addView(log);
+                  box = new EditText(this);
+                  send = new Button(this);
+                  l.addView(status);
+                  l.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+                  l.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                  l.addView(box);
+                  l.addView(send);
                   setContentView(l);
-                  go.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) {
-                          go.setEnabled(false);
-                          start(num.getText().toString().replaceAll("[^0-9]", ""));
+                  list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+                      public void onItemClick(AdapterView<?> a, View v, int i, long id) {
+                          open = order.get(i);
+                          box.setText("");
+                          draw();
                       }
                   });
+                  send.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          String t = box.getText().toString().trim();
+                          if (t.length() == 0) return;
+                          if (open == null) {
+                              start(t.replaceAll("[^0-9]", ""));
+                          } else try {
+                              String line = open + "\t" + Base64.encodeToString(
+                                  t.getBytes("UTF-8"), Base64.NO_WRAP) + "\n";
+                              p.getOutputStream().write(line.getBytes("UTF-8"));
+                              p.getOutputStream().flush();
+                          } catch (Exception e) {
+                              status.setText("Send failed: " + e);
+                              return;
+                          }
+                          box.setText("");
+                      }
+                  });
+                  draw();
+                  if (new File(getFilesDir(), "paired").exists()) start("");
+                  else status.setText("Type your number with country code, then tap Pair");
               }
 
-              void start(final String number) {
+              void draw() {
+                  boolean chat = open != null;
+                  list.setVisibility(chat ? View.GONE : View.VISIBLE);
+                  scroll.setVisibility(chat ? View.VISIBLE : View.GONE);
+                  box.setVisibility(chat || p == null ? View.VISIBLE : View.GONE);
+                  send.setVisibility(box.getVisibility());
+                  send.setText(chat ? "Send" : "Pair");
+                  adapter.clear();
+                  for (String j : order) adapter.add(names.get(j));
+                  if (chat) {
+                      log.setText(chats.get(open));
+                      scroll.post(new Runnable() {
+                          public void run() { scroll.fullScroll(View.FOCUS_DOWN); }
+                      });
+                  }
+              }
+
+              static String dec(String s) {
+                  return new String(Base64.decode(s, Base64.DEFAULT));
+              }
+
+              void handle(String line) {
+                  String[] f = line.split("\t", -1);
+                  if (f.length != 4 || !f[0].equals("M")) {
+                      status.setText(line);
+                      return;
+                  }
+                  String jid = f[1], title = dec(f[2]);
+                  if (!chats.containsKey(jid)) {
+                      chats.put(jid, new StringBuilder());
+                      names.put(jid, jid.split("@")[0]);
+                  }
+                  if (title.length() > 0) names.put(jid, title);
+                  chats.get(jid).append(dec(f[3])).append("\n\n");
+                  order.remove(jid);
+                  order.add(0, jid);
+                  draw();
+              }
+
+              void start(String number) {
+                  try {
+                      ProcessBuilder pb = new ProcessBuilder(
+                          getApplicationInfo().nativeLibraryDir + "/libboot.so", number);
+                      pb.directory(getFilesDir());
+                      pb.redirectErrorStream(true);
+                      p = pb.start();
+                  } catch (Exception e) {
+                      status.setText("could not start: " + e);
+                      return;
+                  }
+                  draw();
                   new Thread() {
                       public void run() {
                           try {
-                              ProcessBuilder pb = new ProcessBuilder(
-                                  getApplicationInfo().nativeLibraryDir + "/libboot.so", number);
-                              pb.directory(getFilesDir());
-                              pb.redirectErrorStream(true);
-                              p = pb.start();
                               BufferedReader r = new BufferedReader(
                                   new InputStreamReader(p.getInputStream()));
-                              String line;
-                              while ((line = r.readLine()) != null) show(line);
-                              show("exit code: " + p.waitFor());
-                          } catch (Exception e) {
-                              show("could not start: " + e);
+                              String s;
+                              while ((s = r.readLine()) != null) post(s);
+                              post("Engine stopped");
+                          } catch (IOException e) {
+                              post("Engine error: " + e);
                           }
                       }
                   }.start();
               }
 
-              void show(final String line) {
+              void post(final String s) {
                   runOnUiThread(new Runnable() {
-                      public void run() { out.append(line + "\n"); }
+                      public void run() { handle(s); }
                   });
+              }
+
+              public void onBackPressed() {
+                  if (open != null) {
+                      open = null;
+                      box.setText("");
+                      draw();
+                  } else moveTaskToBack(true);
               }
 
               protected void onDestroy() {
@@ -189,7 +352,8 @@ jobs:
               <uses-sdk android:minSdkVersion="10" android:targetSdkVersion="10"/>
               <uses-permission android:name="android.permission.INTERNET"/>
               <application android:label="WA Gingerbread">
-                  <activity android:name=".Main">
+                  <activity android:name=".Main" android:launchMode="singleTask"
+                      android:configChanges="orientation|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
@@ -219,8 +383,6 @@ jobs:
           $BT/aapt package -f -M AndroidManifest.xml -I $JAR -F raw.apk
           (cd stage && zip -r ../raw.apk classes.dex lib)
           $BT/zipalign -f 4 raw.apk aligned.apk
-          keytool -genkeypair -keystore k.jks -storepass android -keypass android \
-            -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname CN=test
           $BT/apksigner sign --ks k.jks --ks-pass pass:android \
             --min-sdk-version 10 --out boottest.apk aligned.apk
 
