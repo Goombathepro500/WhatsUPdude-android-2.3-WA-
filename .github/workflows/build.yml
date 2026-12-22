@@ -40,6 +40,7 @@ jobs:
           	"encoding/base64"
           	"strings"
           	"sync"
+          	"time"
           	"context"
           	_ "embed"
           	"fmt"
@@ -102,7 +103,7 @@ jobs:
           	check(err)
           	dev, err := db.GetFirstDevice(ctx)
           	check(err)
-          	c := whatsmeow.NewClient(dev, waLog.Stdout("wa", "WARN", false))
+          	c := whatsmeow.NewClient(dev, waLog.Noop)
           	c.AddEventHandler(func(e any) {
           		switch v := e.(type) {
           		case *events.PairSuccess:
@@ -110,7 +111,24 @@ jobs:
           			os.WriteFile("paired", nil, 0600)
           		case *events.Connected:
           			fmt.Println("CONNECTED. Send yourself a test message.")
-          		case *events.LoggedOut:
+          		case *events.CallOffer:
+          if time.Since(v.Timestamp) < time.Minute {
+          	name := v.From.User
+          	if i, err := c.Store.Contacts.GetContact(ctx, v.From.ToNonAD()); err == nil && i.Found {
+          		if i.FullName != "" {
+          			name = i.FullName
+          		} else if i.PushName != "" {
+          			name = i.PushName
+          		}
+          	}
+          	fmt.Println("C\t" + b64([]byte(name)))
+          }
+          case *events.CallTerminate, *events.CallAccept, *events.CallReject:
+          	fmt.Println("E")
+          case *events.ConnectFailure:
+          	fmt.Println("Connection failed:", v.Reason)
+          case *events.LoggedOut:
+          	os.Remove("paired")
           			fmt.Println("Logged out. Clear app data and pair again.")
           		case *events.Message:
           			chat := v.Info.Chat
@@ -139,6 +157,9 @@ jobs:
           				who = "Me"
           			}
           			emit(chat.String(), title, who+": "+text)
+          if !v.Info.IsFromMe {
+          	fmt.Println("N\t" + b64([]byte(v.Info.PushName)) + "\t" + b64([]byte(text)))
+          }
           		}
           	})
 
@@ -188,6 +209,8 @@ jobs:
           package boot.test;
 
           import android.app.Activity;
+          import android.app.NotificationManager;
+          import android.content.Intent;
           import android.os.Bundle;
           import android.util.Base64;
           import android.view.View;
@@ -196,7 +219,6 @@ jobs:
           import java.util.*;
 
           public class Main extends Activity {
-              Process p;
               TextView status, log;
               EditText box;
               Button send;
@@ -245,8 +267,8 @@ jobs:
                           } else try {
                               String line = open + "\t" + Base64.encodeToString(
                                   t.getBytes("UTF-8"), Base64.NO_WRAP) + "\n";
-                              p.getOutputStream().write(line.getBytes("UTF-8"));
-                              p.getOutputStream().flush();
+                              Engine.p.getOutputStream().write(line.getBytes("UTF-8"));
+                              Engine.p.getOutputStream().flush();
                           } catch (Exception e) {
                               status.setText("Send failed: " + e);
                               return;
@@ -254,6 +276,9 @@ jobs:
                           box.setText("");
                       }
                   });
+                  Engine.ui = this;
+                  for (String x : Engine.lines) handle(x);
+                  status.setText(Engine.last);
                   draw();
                   if (new File(getFilesDir(), "paired").exists()) start("");
                   else status.setText("Type your number with country code, then tap Pair");
@@ -263,7 +288,7 @@ jobs:
                   boolean chat = open != null;
                   list.setVisibility(chat ? View.GONE : View.VISIBLE);
                   scroll.setVisibility(chat ? View.VISIBLE : View.GONE);
-                  box.setVisibility(chat || p == null ? View.VISIBLE : View.GONE);
+                  box.setVisibility(chat || Engine.p == null ? View.VISIBLE : View.GONE);
                   send.setVisibility(box.getVisibility());
                   send.setText(chat ? "Send" : "Pair");
                   adapter.clear();
@@ -299,36 +324,18 @@ jobs:
               }
 
               void start(String number) {
-                  try {
-                      ProcessBuilder pb = new ProcessBuilder(
-                          getApplicationInfo().nativeLibraryDir + "/libboot.so", number);
-                      pb.directory(getFilesDir());
-                      pb.redirectErrorStream(true);
-                      p = pb.start();
-                  } catch (Exception e) {
-                      status.setText("could not start: " + e);
-                      return;
-                  }
-                  draw();
-                  new Thread() {
-                      public void run() {
-                          try {
-                              BufferedReader r = new BufferedReader(
-                                  new InputStreamReader(p.getInputStream()));
-                              String s;
-                              while ((s = r.readLine()) != null) post(s);
-                              post("Engine stopped");
-                          } catch (IOException e) {
-                              post("Engine error: " + e);
-                          }
-                      }
-                  }.start();
+                  startService(new Intent(this, Engine.class).putExtra("n", number));
               }
 
-              void post(final String s) {
-                  runOnUiThread(new Runnable() {
-                      public void run() { handle(s); }
-                  });
+              protected void onResume() {
+                  super.onResume();
+                  Engine.visible = true;
+                  ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2);
+              }
+
+              protected void onPause() {
+                  Engine.visible = false;
+                  super.onPause();
               }
 
               public void onBackPressed() {
@@ -340,17 +347,141 @@ jobs:
               }
 
               protected void onDestroy() {
-                  if (p != null) p.destroy();
+                  if (Engine.ui == this) Engine.ui = null;
                   super.onDestroy();
+              }
+          }
+          EOF
+
+          cat > src/boot/test/Engine.java <<'EOF'
+          package boot.test;
+
+          import android.app.*;
+          import android.content.*;
+          import android.media.*;
+          import android.net.wifi.WifiManager;
+          import android.os.*;
+          import android.util.Base64;
+          import java.io.*;
+          import java.util.*;
+
+          public class Engine extends Service {
+              static Process p;
+              static Main ui;
+              static boolean visible;
+              static String last = "Starting...";
+              static ArrayList<String> lines = new ArrayList<String>();
+              Handler h = new Handler();
+              PowerManager.WakeLock wake;
+              WifiManager.WifiLock wifi;
+              Runnable hush = new Runnable() {
+                  public void run() { notes().cancel(3); }
+              };
+
+              public IBinder onBind(Intent i) { return null; }
+
+              NotificationManager notes() {
+                  return (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+              }
+
+              Notification note(String title, String text) {
+                  Notification n = new Notification(android.R.drawable.stat_notify_chat,
+                      title, System.currentTimeMillis());
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                      new Intent(this, Main.class), 0);
+                  try {
+                      // Removed from new SDKs, but it is how Gingerbread does it
+                      Notification.class.getMethod("setLatestEventInfo", Context.class,
+                          CharSequence.class, CharSequence.class, PendingIntent.class)
+                          .invoke(n, this, title, text, open);
+                  } catch (Exception e) {
+                      throw new RuntimeException(e);
+                  }
+                  return n;
+              }
+
+              public int onStartCommand(Intent i, int flags, int id) {
+                  startForeground(1, note("WA Gingerbread", "Connected in background"));
+                  if (wake == null) {
+                      wake = ((PowerManager) getSystemService(POWER_SERVICE))
+                          .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wa");
+                      wake.acquire();
+                      wifi = ((WifiManager) getSystemService(WIFI_SERVICE)).createWifiLock("wa");
+                      wifi.acquire();
+                  }
+                  if (p != null) return START_STICKY;
+                  String number = i == null ? "" : i.getStringExtra("n");
+                  try {
+                      ProcessBuilder pb = new ProcessBuilder(
+                          getApplicationInfo().nativeLibraryDir + "/libboot.so", number);
+                      pb.directory(getFilesDir());
+                      pb.redirectErrorStream(true);
+                      p = pb.start();
+                  } catch (Exception e) {
+                      on("could not start: " + e);
+                      return START_STICKY;
+                  }
+                  lines.clear();
+                  final Process run = p;
+                  new Thread() {
+                      public void run() {
+                          try {
+                              BufferedReader r = new BufferedReader(
+                                  new InputStreamReader(run.getInputStream()));
+                              String s;
+                              while ((s = r.readLine()) != null) post(s);
+                          } catch (IOException e) {}
+                          post("Engine stopped. Force stop the app and reopen it.");
+                      }
+                  }.start();
+                  return START_STICKY;
+              }
+
+              void post(final String s) {
+                  h.post(new Runnable() {
+                      public void run() { on(s); }
+                  });
+              }
+
+              static String dec(String s) {
+                  return new String(Base64.decode(s, Base64.DEFAULT));
+              }
+
+              void on(String s) {
+                  String[] f = s.split("\t", -1);
+                  if (f[0].equals("N") && f.length == 3) {
+                      if (visible) return;
+                      Notification n = note(dec(f[1]), dec(f[2]));
+                      n.defaults = Notification.DEFAULT_ALL;
+                      n.flags = Notification.FLAG_AUTO_CANCEL | Notification.FLAG_SHOW_LIGHTS;
+                      notes().notify(2, n);
+                  } else if (f[0].equals("C") && f.length == 2) {
+                      Notification n = note("Incoming WhatsApp call", dec(f[1]));
+                      n.sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                      n.audioStreamType = AudioManager.STREAM_RING;
+                      n.vibrate = new long[] {0, 800, 800, 800, 800, 800};
+                      n.flags = Notification.FLAG_INSISTENT | Notification.FLAG_AUTO_CANCEL;
+                      notes().notify(3, n);
+                      h.removeCallbacks(hush);
+                      h.postDelayed(hush, 45000);
+                  } else if (s.equals("E")) {
+                      hush.run();
+                  } else {
+                      if (f[0].equals("M")) lines.add(s);
+                      else last = s;
+                      if (ui != null) ui.handle(s);
+                  }
               }
           }
           EOF
 
           cat > AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="boot.test" android:versionCode="1" android:versionName="1">
+              package="boot.test" android:versionCode="2" android:versionName="1">
               <uses-sdk android:minSdkVersion="10" android:targetSdkVersion="10"/>
               <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
               <application android:label="WA Gingerbread">
                   <activity android:name=".Main" android:launchMode="singleTask"
                       android:configChanges="orientation|keyboardHidden">
@@ -359,6 +490,7 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <service android:name=".Engine"/>
               </application>
           </manifest>
           EOF
@@ -378,7 +510,7 @@ jobs:
           BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
           JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
           mkdir classes
-          javac -source 8 -target 8 -bootclasspath $JAR -d classes src/boot/test/Main.java
+          javac -source 8 -target 8 -bootclasspath $JAR -d classes src/boot/test/*.java
           $BT/d8 --min-api 10 --lib $JAR --output stage classes/boot/test/*.class
           $BT/aapt package -f -M AndroidManifest.xml -I $JAR -F raw.apk
           (cd stage && zip -r ../raw.apk classes.dex lib)
