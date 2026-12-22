@@ -1,9 +1,11 @@
-name: Gingerbread boot test
+name: WhatsApp Gingerbread pairing
 on: [push, workflow_dispatch]
 
 jobs:
   apk:
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: auto
     steps:
       - uses: actions/setup-go@v5
         with:
@@ -23,44 +25,87 @@ jobs:
 
           import (
           	"context"
-          	"crypto/tls"
-          	"crypto/x509"
           	_ "embed"
           	"fmt"
           	"net"
-          	"net/http"
           	"os"
           	"runtime"
           	"time"
+
+          	"go.mau.fi/whatsmeow"
+          	"go.mau.fi/whatsmeow/store/sqlstore"
+          	"go.mau.fi/whatsmeow/types/events"
+          	waLog "go.mau.fi/whatsmeow/util/log"
+          	_ "modernc.org/sqlite"
           )
 
-          // Gingerbread's own root certificates are too old, so ship fresh ones
           //go:embed cacert.pem
           var pem []byte
 
-          func main() {
-          	fmt.Println("GO IS ALIVE:", runtime.Version())
-          	k, _ := os.ReadFile("/proc/version")
-          	fmt.Println(string(k))
+          func check(err error) {
+          	if err != nil {
+          		fmt.Println("ERROR:", err)
+          		os.Exit(1)
+          	}
+          }
 
-          	// Android has no /etc/resolv.conf, so set DNS ourselves
+          func main() {
+          	fmt.Println("Engine starting,", runtime.Version())
+          	check(os.WriteFile("cacert.pem", pem, 0600))
+          	os.Setenv("SSL_CERT_FILE", "cacert.pem")
           	net.DefaultResolver = &net.Resolver{PreferGo: true,
           		Dial: func(ctx context.Context, n, _ string) (net.Conn, error) {
           			var d net.Dialer
           			return d.DialContext(ctx, n, "8.8.8.8:53")
           		}}
 
-          	roots := x509.NewCertPool()
-          	roots.AppendCertsFromPEM(pem)
-          	c := http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{
-          		TLSClientConfig: &tls.Config{RootCAs: roots}}}
-          	r, err := c.Get("https://web.whatsapp.com")
-          	if err != nil {
-          		fmt.Println("HTTPS FAILED:", err)
-          		return
+          	ctx := context.Background()
+          	db, err := sqlstore.New(ctx, "sqlite",
+          		"file:wa.db?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)", nil)
+          	check(err)
+          	dev, err := db.GetFirstDevice(ctx)
+          	check(err)
+          	c := whatsmeow.NewClient(dev, waLog.Stdout("wa", "WARN", false))
+          	c.AddEventHandler(func(e any) {
+          		switch v := e.(type) {
+          		case *events.PairSuccess:
+          			fmt.Println("PAIRED!")
+          		case *events.Connected:
+          			fmt.Println("CONNECTED. Send yourself a test message.")
+          		case *events.LoggedOut:
+          			fmt.Println("Logged out. Clear app data and pair again.")
+          		case *events.Message:
+          			text := v.Message.GetConversation()
+          			if text == "" {
+          				text = v.Message.GetExtendedTextMessage().GetText()
+          			}
+          			fmt.Println(v.Info.PushName+":", text)
+          		}
+          	})
+
+          	if c.Store.ID != nil {
+          		check(c.Connect())
+          	} else {
+          		if len(os.Args) < 2 {
+          			fmt.Println("No number given")
+          			return
+          		}
+          		qr, err := c.GetQRChannel(ctx)
+          		check(err)
+          		check(c.Connect())
+          		<-qr // server is ready for pairing
+          		code, err := c.PairPhone(ctx, os.Args[1], true,
+          			whatsmeow.PairClientChrome, "Chrome (Linux)")
+          		check(err)
+          		fmt.Println("YOUR CODE:", code)
+          		go func() {
+          			for range qr {
+          			}
+          		}()
           	}
-          	r.Body.Close()
-          	fmt.Println("HTTPS OK:", r.Status)
+          	for {
+          		time.Sleep(time.Hour)
+          	}
           }
           EOF
 
@@ -69,27 +114,50 @@ jobs:
 
           import android.app.Activity;
           import android.os.Bundle;
-          import android.widget.ScrollView;
-          import android.widget.TextView;
-          import java.io.BufferedReader;
-          import java.io.InputStreamReader;
+          import android.text.InputType;
+          import android.view.View;
+          import android.widget.*;
+          import java.io.*;
 
           public class Main extends Activity {
               TextView out;
+              Process p;
 
               public void onCreate(Bundle b) {
                   super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  final EditText num = new EditText(this);
+                  num.setHint("Number with country code, digits only");
+                  num.setInputType(InputType.TYPE_CLASS_PHONE);
+                  final Button go = new Button(this);
+                  go.setText("Start");
                   out = new TextView(this);
+                  out.setTextSize(18);
                   ScrollView s = new ScrollView(this);
                   s.addView(out);
-                  setContentView(s);
+                  l.addView(num);
+                  l.addView(go);
+                  l.addView(s);
+                  l.setKeepScreenOn(true);
+                  setContentView(l);
+                  go.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          go.setEnabled(false);
+                          start(num.getText().toString().replaceAll("[^0-9]", ""));
+                      }
+                  });
+              }
+
+              void start(final String number) {
                   new Thread() {
                       public void run() {
                           try {
                               ProcessBuilder pb = new ProcessBuilder(
-                                  getApplicationInfo().nativeLibraryDir + "/libboot.so");
+                                  getApplicationInfo().nativeLibraryDir + "/libboot.so", number);
+                              pb.directory(getFilesDir());
                               pb.redirectErrorStream(true);
-                              Process p = pb.start();
+                              p = pb.start();
                               BufferedReader r = new BufferedReader(
                                   new InputStreamReader(p.getInputStream()));
                               String line;
@@ -107,6 +175,11 @@ jobs:
                       public void run() { out.append(line + "\n"); }
                   });
               }
+
+              protected void onDestroy() {
+                  if (p != null) p.destroy();
+                  super.onDestroy();
+              }
           }
           EOF
 
@@ -115,7 +188,7 @@ jobs:
               package="boot.test" android:versionCode="1" android:versionName="1">
               <uses-sdk android:minSdkVersion="10" android:targetSdkVersion="10"/>
               <uses-permission android:name="android.permission.INTERNET"/>
-              <application android:label="Boot Test">
+              <application android:label="WA Gingerbread">
                   <activity android:name=".Main">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
@@ -131,6 +204,8 @@ jobs:
         run: |
           go mod init boot
           curl -fsSL https://curl.se/ca/cacert.pem -o cacert.pem
+          go get go.mau.fi/whatsmeow@latest modernc.org/sqlite@latest
+          go mod tidy
           CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 \
             go build -trimpath -ldflags="-s -w" -o ../stage/lib/armeabi/libboot.so .
 
